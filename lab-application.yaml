@@ -336,6 +336,8 @@ Resources:
             chown -R apache:apache /var/www/html
             chmod -R +r /var/www/html/cafe
             systemctl restart httpd
+            # ADDED: stop echoing commands from here on so the database password never lands in /var/log/user-data.log
+            set +x
             # Seed the database once: the first instance to find no cafe_db creates it, later instances skip this
             export AWS_DEFAULT_REGION=${AWS::Region}
             DBHOST=$(aws secretsmanager get-secret-value --secret-id ${SecretPathPrefix}/dbUrl --query SecretString --output text)
