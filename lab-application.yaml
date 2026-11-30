@@ -49,6 +49,11 @@ Parameters:
     MinValue: 1
 
   # ADDED: other settings parameterized for reuse.
+  # ADDED: key pair for the application servers so they can be reached over SSH through the bastion (the first version omitted it, so SSH was denied).
+  KeyName:
+    Description: Name of an existing EC2 key pair for SSH access to the application servers.
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: cafe-bastion-key
   InstanceType:
     Description: EC2 instance type for the application servers (was hard-coded t2.micro).
     Type: String
@@ -295,6 +300,8 @@ Resources:
       LaunchTemplateData:
         ImageId: !Ref AmazonLinuxAMIID
         InstanceType: !Ref InstanceType
+        # ADDED: attach the key pair so SSH through the bastion works.
+        KeyName: !Ref KeyName
         IamInstanceProfile:
           Arn: !GetAtt AppInstanceProfile.Arn
         SecurityGroupIds:
@@ -400,6 +407,12 @@ Resources:
       - TimeZoneSecret
       - CurrencySecret
       - ShowServerInfoSecret
+    # ADDED: when the Launch Template changes (for example a new KeyName), replace instances one at a time instead of leaving old ones running.
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT5M
     Properties:
       MinSize: !Ref MinSize
       MaxSize: !Ref MaxSize
