@@ -1,0 +1,645 @@
+AWSTemplateFormatVersion: 2010-09-09
+# CHANGED: Description updated to reflect full HA cafe-app architecture
+Description: >-
+  Cafe Application (HA): ALB + Auto Scaling Group across 2 AZs,
+  Multi-AZ RDS MariaDB, bastion host, Secrets Manager integration,
+  and target-tracking CPU scaling policy.
+
+# CHANGED: Replaced single EC2 instance design with:
+#   - Security groups (ALB, App, RDS, Bastion) with explicit egress
+#   - Application Load Balancer + Target Group + Listener
+#   - Launch Template with UserData that installs and configures cafe-app
+#   - Auto Scaling Group across both private subnets
+#   - Target-tracking scaling policy (avg CPU 50%)
+#   - RDS DB Subnet Group + Multi-AZ MariaDB instance
+#   - Secrets Manager secrets for all 7 app parameters
+#   - IAM Role + Instance Profile so instances can read Secrets Manager
+#   - Bastion host in public subnet with SSH locked to workstation IP
+# REMOVED: Single WebServerInstance, DiskVolume, DiskMountPoint
+
+######################
+# Parameters section
+######################
+# ADDED: Full parameters block for reusability
+
+Parameters:
+
+  NetworkStackName:
+    Type: String
+    # CHANGED: Default updated to new HA network stack name
+    Default: lab-network-kiro
+    Description: Name of the network stack that exports VPC and subnet IDs
+
+  AmazonLinuxAMIID:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    # CHANGED: Updated to Amazon Linux 2023 (AL2023) as required
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI for app instances and bastion (AL2023)
+
+  # ADDED: Instance type parameter
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t3.medium, t2.micro, t2.small]
+    Description: EC2 instance type for app servers and bastion
+
+  # ADDED: Key pair for SSH access
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    # CHANGED: Default set to cafe-bastion-key per lesson requirement
+    Default: cafe-bastion-key
+    Description: EC2 key pair for SSH access to bastion and app instances
+
+  # ADDED: Workstation IP - locked SSH source for bastion
+  WorkstationIp:
+    Type: String
+    # CHANGED: Set to discovered workstation IP with /32
+    Default: 63.229.217.199/32
+    Description: Workstation public IP in CIDR notation (e.g. 1.2.3.4/32)
+
+  # ADDED: ASG sizing parameters
+  AsgMinSize:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Minimum number of instances in the Auto Scaling Group
+
+  AsgMaxSize:
+    Type: Number
+    Default: 6
+    MinValue: 2
+    Description: Maximum number of instances in the Auto Scaling Group
+
+  # ADDED: Target CPU utilisation for the scaling policy
+  ScalingTargetCpu:
+    Type: Number
+    Default: 50
+    MinValue: 10
+    MaxValue: 90
+    Description: Target average CPU utilisation (%) for the ASG scaling policy
+
+  # ADDED: Health check path parameter
+  HealthCheckPath:
+    Type: String
+    # CHANGED: Path set to /cafe/index.php per lesson requirement
+    Default: /cafe/index.php
+    Description: Target group health check path
+
+  # ADDED: RDS settings
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    Description: RDS instance class
+
+  DBAllocatedStorage:
+    Type: Number
+    Default: 20
+    Description: RDS allocated storage in GiB
+
+  DBName:
+    Type: String
+    Default: cafe_db
+    Description: Initial database name
+
+  DBUser:
+    Type: String
+    Default: admin
+    Description: RDS master username (also stored in Secrets Manager)
+
+  DBPassword:
+    Type: String
+    # CHANGED: NoEcho true so the password never appears in console or logs
+    NoEcho: true
+    MinLength: 8
+    Description: RDS master password (16-char alphanumeric; generated externally)
+
+  # ADDED: Secrets Manager path prefix
+  SecretPathPrefix:
+    Type: String
+    Default: /cafe-cf-kiro
+    Description: >-
+      Prefix under which the 7 app secrets are created in Secrets Manager.
+      getAppParameters.php is patched to match this prefix at boot.
+
+  # ADDED: App timezone secret value
+  TimeZone:
+    Type: String
+    Default: America/New_York
+    Description: Value stored in the timeZone secret
+
+  # ADDED: Currency symbol secret value
+  Currency:
+    Type: String
+    Default: USD
+    Description: Value stored in the currency secret
+
+  # ADDED: ShowServerInfo secret value
+  ShowServerInfo:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Value stored in the showServerInfo secret
+
+######################
+# Resources section
+######################
+
+Resources:
+
+  # --- Security Groups ------------------------------------------------------
+
+  # ADDED: ALB security group - HTTP from internet, explicit allow-all egress
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - allow HTTP from internet
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPCID'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      # ADDED: Explicit allow-all egress (required per lesson learnings)
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-ALB-SG'
+
+  # ADDED: App instance security group - HTTP from ALB, SSH from bastion
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: App instances - HTTP from ALB, SSH from bastion
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPCID'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId: !Ref BastionSecurityGroup
+      # ADDED: Explicit allow-all egress
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-App-SG'
+
+  # ADDED: RDS security group - MySQL/MariaDB from app instances only
+  RdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS - MySQL from app instances
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPCID'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+      # ADDED: Explicit allow-all egress
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-RDS-SG'
+
+  # ADDED: Bastion security group - SSH from workstation only
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Bastion - SSH from workstation IP only
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPCID'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          # CHANGED: CidrIp set to workstation IP parameter
+          CidrIp: !Ref WorkstationIp
+      # ADDED: Explicit allow-all egress
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Bastion-SG'
+
+  # --- IAM Role for EC2 instances ------------------------------------------
+  # ADDED: IAM role so app instances can read Secrets Manager secrets
+
+  AppInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-AppInstanceRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # ADDED: SSM for session manager convenience; not required for Secrets access
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: SecretsManagerRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # ADDED: Allow GetSecretValue only on secrets under the /cafe-cf-kiro prefix
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${SecretPathPrefix}/*'
+
+  AppInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref AppInstanceRole
+
+  # --- Secrets Manager secrets ---------------------------------------------
+  # ADDED: 7 secrets the app reads via getAppParameters.php
+
+  SecretDbUrl:
+    Type: AWS::SecretsManager::Secret
+    # CHANGED: Now populated directly from RDS endpoint attribute - no placeholder needed
+    DependsOn: RDSInstance
+    Properties:
+      # CHANGED: Path prefix is a parameter so it can be repointed without editing the template
+      Name: !Sub '${SecretPathPrefix}/dbUrl'
+      Description: RDS endpoint for cafe-app
+      # CHANGED: Use the actual RDS endpoint, available once RDSInstance is created
+      SecretString: !GetAtt RDSInstance.Endpoint.Address
+
+  SecretDbName:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${SecretPathPrefix}/dbName'
+      Description: Database name for cafe-app
+      SecretString: !Ref DBName
+
+  SecretDbUser:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${SecretPathPrefix}/dbUser'
+      Description: Database username for cafe-app
+      SecretString: !Ref DBUser
+
+  SecretDbPassword:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${SecretPathPrefix}/dbPassword'
+      Description: Database password for cafe-app
+      # CHANGED: NoEcho on parameter; password stored in Secrets Manager, not in template output
+      SecretString: !Ref DBPassword
+
+  SecretTimeZone:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${SecretPathPrefix}/timeZone'
+      Description: Application timezone
+      SecretString: !Ref TimeZone
+
+  SecretCurrency:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${SecretPathPrefix}/currency'
+      Description: Currency symbol for cafe-app
+      SecretString: !Ref Currency
+
+  SecretShowServerInfo:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${SecretPathPrefix}/showServerInfo'
+      Description: Whether to show server info in cafe-app
+      SecretString: !Ref ShowServerInfo
+
+  # --- RDS ------------------------------------------------------------------
+  # ADDED: DB Subnet Group spanning both private subnets
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for RDS Multi-AZ
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1ID'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet2ID'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-DBSubnetGroup'
+
+  # ADDED: Multi-AZ MariaDB instance
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    # ADDED: DeletionPolicy Delete per requirement - stack delete removes the DB
+    DeletionPolicy: Delete
+    # ADDED: UpdateReplacePolicy Delete to match
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${AWS::StackName}-db'
+      DBInstanceClass: !Ref DBInstanceClass
+      Engine: mariadb
+      EngineVersion: '10.11'
+      MasterUsername: !Ref DBUser
+      MasterUserPassword: !Ref DBPassword
+      DBName: !Ref DBName
+      AllocatedStorage: !Ref DBAllocatedStorage
+      StorageType: gp2
+      # CHANGED: MultiAZ enabled for high availability
+      MultiAZ: true
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RdsSecurityGroup
+      PubliclyAccessible: false
+      # ADDED: Disable final snapshot so stack delete is clean
+      DeleteAutomatedBackups: true
+      BackupRetentionPeriod: 1
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-RDS'
+
+  # --- Application Load Balancer -------------------------------------------
+  # ADDED: ALB, Target Group, and Listener
+
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${AWS::StackName}-ALB'
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      Subnets:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PublicSubnet1ID'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PublicSubnet2ID'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-ALB'
+
+  # ADDED: Target group with health check at /cafe/index.php
+  AppTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-TG'
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPCID'
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      # CHANGED: HealthCheckPath set to /cafe/index.php per lesson requirement
+      HealthCheckPath: !Ref HealthCheckPath
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-TG'
+
+  # ADDED: HTTP listener forwarding to the target group
+  AlbListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref AppTargetGroup
+
+  # --- Launch Template -----------------------------------------------------
+  # ADDED: Launch template replaces the old single EC2 instance
+
+  AppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-LT'
+      LaunchTemplateData:
+        ImageId: !Ref AmazonLinuxAMIID
+        InstanceType: !Ref InstanceType
+        # CHANGED: KeyName set via parameter (default cafe-bastion-key)
+        KeyName: !Ref KeyName
+        IamInstanceProfile:
+          Arn: !GetAtt AppInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref AppSecurityGroup
+        # ADDED: UserData installs and configures cafe-app on AL2023 using dnf
+        UserData:
+          Fn::Base64:
+            !Sub |
+              #!/bin/bash
+              # ADDED: UserData script for cafe-app on Amazon Linux 2023
+              set -euo pipefail
+              exec > >(tee /var/log/user-data.log | logger -t user-data) 2>&1
+
+              echo "=== Starting cafe-app setup ==="
+              REGION="${AWS::Region}"
+              STACK="${AWS::StackName}"
+              SECRET_PREFIX="${SecretPathPrefix}"
+
+              # -- Install packages (dnf for AL2023) --------------------------
+              # CHANGED: Using dnf instead of yum (AL2023 requirement)
+              dnf update -y
+              dnf install -y httpd php php-mysqlnd unzip mariadb105
+
+              systemctl enable httpd
+              systemctl start httpd
+
+              # -- Download and extract cafe-app -------------------------------
+              # ADDED: Download the three zip files from rclc/cafe-app
+              BASE_URL="https://raw.githubusercontent.com/rclc/cafe-app/main"
+              cd /tmp
+
+              curl -fsSL "$BASE_URL/cafe.zip"  -o cafe.zip
+              curl -fsSL "$BASE_URL/aws.zip"   -o aws.zip
+              curl -fsSL "$BASE_URL/db.zip"    -o db.zip
+
+              # cafe.zip extracts to a cafe/ directory; place under /var/www/html
+              unzip -o cafe.zip  -d /var/www/html/
+              # aws.zip contains the SDK source files; place alongside the app
+              unzip -o aws.zip   -d /var/www/html/cafe/
+              # db.zip contains db/sql/create-db.sql
+              unzip -o db.zip    -d /tmp/
+
+              # ADDED: Download aws.phar directly into the cafe directory
+              # aws.phar is a separate file in the repo (not inside aws.zip)
+              # Must be downloaded after cafe.zip is extracted so the directory exists
+              curl -fsSL "$BASE_URL/aws.phar"  -o /var/www/html/cafe/aws.phar
+
+              chown -R apache:apache /var/www/html/cafe
+              chmod -R 755          /var/www/html/cafe
+
+              # -- Patch getAppParameters.php ----------------------------------
+              # CHANGED: Swap lines 3 and 4 so aws.phar is required (not aws-autoloader.php)
+              # Line 3 must be: require 'aws.phar';
+              # Line 4 must be: // require 'aws-autoloader.php';   (commented)
+              APP_PARAMS="/var/www/html/cafe/getAppParameters.php"
+
+              # Swap: uncomment the aws.phar require; comment the autoloader require
+              sed -i \
+                "s|^//.*require.*aws\.phar.*|require 'aws.phar';|" \
+                "$APP_PARAMS"
+              sed -i \
+                "s|^require.*aws-autoloader\.php.*|// require 'aws-autoloader.php';|" \
+                "$APP_PARAMS"
+
+              # CHANGED: Rewrite the secret path prefix from /cafe/ to the parameter value
+              # The app hard-codes '/cafe/' in getAppParameters.php; we sed it to our prefix
+              sed -i \
+                "s|/cafe/|${SecretPathPrefix}/|g" \
+                "$APP_PARAMS"
+
+              # -- Retrieve secrets from Secrets Manager -----------------------
+              # ADDED: Helper to fetch a single secret value without logging the value
+              get_secret() {
+                aws secretsmanager get-secret-value \
+                  --region "$REGION" \
+                  --secret-id "$1" \
+                  --query SecretString \
+                  --output text
+              }
+
+              # CHANGED: DB host is now read from Secrets Manager (dbUrl secret is
+              # pre-populated with the RDS endpoint by CloudFormation at stack creation)
+              DB_HOST=$(get_secret "${SecretPathPrefix}/dbUrl")
+              DB_NAME=$(get_secret "${SecretPathPrefix}/dbName")
+              DB_USER=$(get_secret "${SecretPathPrefix}/dbUser")
+
+              # CHANGED: Password retrieved into a variable; never echoed; set -x is OFF
+              # Retrieve password without tracing to prevent log leakage
+              DB_PASS=$(get_secret "${SecretPathPrefix}/dbPassword")
+
+              # -- Seed the database (idempotent) -----------------------------
+              # ADDED: Only run create-db.sql if cafe_db does not already exist
+              DB_EXISTS=$(mysql -h "$DB_HOST" -u "$DB_USER" -p"$DB_PASS" \
+                -e "SHOW DATABASES LIKE '$DB_NAME';" 2>/dev/null | grep -c "$DB_NAME" || true)
+
+              if [ "$DB_EXISTS" -eq 0 ]; then
+                echo "Seeding database..."
+                # CHANGED: Password passed via env var so it does not appear in the process list
+                MYSQL_PWD="$DB_PASS" mysql -h "$DB_HOST" -u "$DB_USER" \
+                  "$DB_NAME" < /tmp/db/sql/create-db.sql
+                echo "Database seeded."
+              else
+                echo "Database already exists, skipping seed."
+              fi
+
+              # Unset password variable immediately after use
+              unset DB_PASS
+
+              # -- Restart Apache ----------------------------------------------
+              systemctl restart httpd
+
+              echo "=== cafe-app setup complete ==="
+
+  # --- Auto Scaling Group ---------------------------------------------------
+  # ADDED: ASG across both private subnets
+
+  AppAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - RDSInstance
+      - AlbListener
+      - SecretDbUrl
+      - SecretDbName
+      - SecretDbUser
+      - SecretDbPassword
+    Properties:
+      AutoScalingGroupName: !Sub '${AWS::StackName}-ASG'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppLaunchTemplate
+        Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref AsgMinSize
+      MaxSize: !Ref AsgMaxSize
+      DesiredCapacity: !Ref AsgMinSize
+      # CHANGED: VPCZoneIdentifier now references both private subnets (HA)
+      VPCZoneIdentifier:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1ID'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet2ID'
+      TargetGroupARNs:
+        - !Ref AppTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-AppServer'
+          PropagateAtLaunch: true
+
+  # ADDED: Target-tracking scaling policy - maintain avg CPU at 50%
+  CpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AppAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        # CHANGED: Target value driven by parameter (default 50%)
+        TargetValue: !Ref ScalingTargetCpu
+
+  # --- Bastion Host ---------------------------------------------------------
+  # ADDED: Bastion in public subnet 1; SSH locked to workstation IP
+
+  BastionHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref AmazonLinuxAMIID
+      # CHANGED: KeyName uses parameter
+      KeyName: !Ref KeyName
+      SubnetId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-PublicSubnet1ID'
+      SecurityGroupIds:
+        - !Ref BastionSecurityGroup
+      # ADDED: Bastion needs a public IP to be reachable
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Bastion'
+
+######################
+# Outputs section
+######################
+# CHANGED: Completely new outputs reflecting the HA architecture
+
+Outputs:
+
+  AlbDnsName:
+    Description: Application Load Balancer DNS name
+    Value: !Sub 'http://${ApplicationLoadBalancer.DNSName}/cafe/index.php'
+    Export:
+      Name: !Sub '${AWS::StackName}-AlbURL'
+
+  RdsEndpoint:
+    Description: RDS instance endpoint
+    Value: !GetAtt RDSInstance.Endpoint.Address
+    Export:
+      Name: !Sub '${AWS::StackName}-RdsEndpoint'
+
+  BastionPublicIp:
+    Description: Bastion host public IP
+    Value: !GetAtt BastionHost.PublicIp
+    Export:
+      Name: !Sub '${AWS::StackName}-BastionIP'
+
+  AutoScalingGroupName:
+    Description: Auto Scaling Group name
+    Value: !Ref AppAutoScalingGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-ASGName'
+
+  TargetGroupArn:
+    Description: ALB Target Group ARN
+    Value: !Ref AppTargetGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-TargetGroupArn'

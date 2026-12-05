@@ -1,0 +1,323 @@
+AWSTemplateFormatVersion: 2010-09-09
+# CHANGED: Updated description to reflect HA multi-AZ architecture
+Description: >-
+  Network Template (HA): VPC with 2 AZs, public + private subnets per AZ,
+  Internet Gateway, 2 NAT Gateways, and separate public/private route tables.
+
+# CHANGED: Replaced single-subnet design with full HA layout:
+#   VPC (new CIDR 10.1.0.0/16)
+#   Internet Gateway
+#   2 Public Subnets (AZ1, AZ2)   <- ADDED second public subnet
+#   2 Private Subnets (AZ1, AZ2)  <- ADDED both private subnets
+#   2 Elastic IPs + 2 NAT Gateways <- ADDED for private-subnet egress
+#   1 Public Route Table (shared)
+#   2 Private Route Tables (one per AZ, default route to that AZ's NAT GW)
+#   Explicit subnet-route-table associations for every subnet
+
+######################
+# Parameters section
+######################
+# ADDED: Parameters block – makes CIDRs and AZ selections reusable
+Parameters:
+
+  VpcCidr:
+    Type: String
+    # CHANGED: Default changed from 10.0.0.0/16 to 10.1.0.0/16 to avoid overlap
+    Default: 10.1.0.0/16
+    Description: CIDR block for the VPC
+
+  PublicSubnet1Cidr:
+    Type: String
+    Default: 10.1.0.0/24
+    Description: CIDR for public subnet in AZ1
+
+  PublicSubnet2Cidr:
+    Type: String
+    # ADDED: second public subnet CIDR
+    Default: 10.1.1.0/24
+    Description: CIDR for public subnet in AZ2
+
+  PrivateSubnet1Cidr:
+    Type: String
+    # ADDED: private subnet CIDR for AZ1
+    Default: 10.1.2.0/24
+    Description: CIDR for private subnet in AZ1
+
+  PrivateSubnet2Cidr:
+    Type: String
+    # ADDED: private subnet CIDR for AZ2
+    Default: 10.1.3.0/24
+    Description: CIDR for private subnet in AZ2
+
+######################
+# Resources section
+######################
+
+Resources:
+
+  ## VPC
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      # CHANGED: CidrBlock now driven by parameter (default 10.1.0.0/16)
+      CidrBlock: !Ref VpcCidr
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-VPC'
+
+  ## Internet Gateway
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-IGW'
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  ## Public Route Table (shared by both public subnets)
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-PublicRT'
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  ## Public Subnet 1 (AZ1)
+  # CHANGED: Renamed from PublicSubnet to PublicSubnet1; CIDR driven by parameter
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet1Cidr
+      MapPublicIpOnLaunch: true
+      # ADDED: MapPublicIpOnLaunch so bastion/ALB nodes get public IPs
+      AvailabilityZone: !Select
+        - 0
+        - !GetAZs
+          Ref: AWS::Region
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-PublicSubnet1'
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet1NetworkAclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      NetworkAclId: !GetAtt VPC.DefaultNetworkAcl
+
+  ## Public Subnet 2 (AZ2)
+  # ADDED: Second public subnet for multi-AZ ALB and second NAT Gateway
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet2Cidr
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select
+        - 1
+        - !GetAZs
+          Ref: AWS::Region
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-PublicSubnet2'
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2NetworkAclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      NetworkAclId: !GetAtt VPC.DefaultNetworkAcl
+
+  ## Private Subnet 1 (AZ1)
+  # ADDED: Private subnets host ASG instances and RDS
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet1Cidr
+      AvailabilityZone: !Select
+        - 0
+        - !GetAZs
+          Ref: AWS::Region
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-PrivateSubnet1'
+
+  ## Private Subnet 2 (AZ2)
+  # ADDED
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet2Cidr
+      AvailabilityZone: !Select
+        - 1
+        - !GetAZs
+          Ref: AWS::Region
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-PrivateSubnet2'
+
+  ## NAT Gateways (one per AZ for HA)
+  # ADDED: Elastic IPs and NAT Gateways so private instances can reach the internet
+
+  NatEip1:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGateway1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip1.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-NAT1'
+
+  NatEip2:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGateway2:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip2.AllocationId
+      SubnetId: !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-NAT2'
+
+  ## Private Route Table 1 (AZ1) – default route to NAT GW 1
+  # ADDED: Separate private route table per AZ so each AZ uses its own NAT GW
+
+  PrivateRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-PrivateRT1'
+
+  PrivateRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway1
+
+  # ADDED: Explicit association – PrivateSubnet1 uses PrivateRouteTable1
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable1
+
+  ## Private Route Table 2 (AZ2) – default route to NAT GW 2
+  # ADDED
+
+  PrivateRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-PrivateRT2'
+
+  PrivateRoute2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway2
+
+  # ADDED: Explicit association – PrivateSubnet2 uses PrivateRouteTable2
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable2
+
+######################
+# Outputs section
+######################
+# CHANGED: Expanded outputs; old single PublicSubnet export replaced by four subnet exports
+
+Outputs:
+
+  VPC:
+    Description: VPC ID
+    Value: !Ref VPC
+    Export:
+      Name: !Sub '${AWS::StackName}-VPCID'
+
+  # CHANGED: Renamed export from -SubnetID to -PublicSubnet1ID for clarity
+  PublicSubnet1:
+    Description: Public subnet in AZ1 (ALB node, bastion)
+    Value: !Ref PublicSubnet1
+    Export:
+      Name: !Sub '${AWS::StackName}-PublicSubnet1ID'
+
+  # ADDED
+  PublicSubnet2:
+    Description: Public subnet in AZ2 (ALB node)
+    Value: !Ref PublicSubnet2
+    Export:
+      Name: !Sub '${AWS::StackName}-PublicSubnet2ID'
+
+  # ADDED
+  PrivateSubnet1:
+    Description: Private subnet in AZ1 (ASG, RDS)
+    Value: !Ref PrivateSubnet1
+    Export:
+      Name: !Sub '${AWS::StackName}-PrivateSubnet1ID'
+
+  # ADDED
+  PrivateSubnet2:
+    Description: Private subnet in AZ2 (ASG, RDS)
+    Value: !Ref PrivateSubnet2
+    Export:
+      Name: !Sub '${AWS::StackName}-PrivateSubnet2ID'
+
+  VpcCidr:
+    Description: VPC CIDR block (useful for security group rules)
+    Value: !Ref VpcCidr
+    Export:
+      Name: !Sub '${AWS::StackName}-VpcCidr'
